@@ -26,6 +26,9 @@
     "registry": "https://npm.pkg.github.com"
   },
   "dependencies": {
-    "axios": "^1.19.0"
+    "@sap-cloud-sdk/http-client": "^4.10.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
   }
 }

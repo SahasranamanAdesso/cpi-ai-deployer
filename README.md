@@ -2,14 +2,14 @@
 
 Deploy SAP Integration Suite (CPI) iFlow artifacts via the Integration Runtime
 (`it-rt`) OData API, from **any** Node.js application. No dependency on CAP,
-Cloud Foundry, or any particular framework - just Node + `axios`.
+Cloud Foundry, or any particular framework - just Node + the SAP Cloud SDK.
 
 Source: [github.com/SahasranamanAdesso/cpi-ai-deployer](https://github.com/SahasranamanAdesso/cpi-ai-deployer).
 Published to **GitHub Packages** as `@david10ten/deployer`.
 
 - [Install](#install)
 - [Quickstart](#quickstart)
-- [Getting your CPI credentials](#getting-your-cpi-credentials)
+- [Configuring the CPI destination](#configuring-the-cpi-destination)
 - [Credential resolution](#credential-resolution)
 - [API reference](#api-reference)
 - [Error handling](#error-handling)
@@ -56,14 +56,7 @@ GitHub token that has at least `read:packages`.
 const { CpiDeployer } = require('@david10ten/deployer');
 const fs = require('fs');
 
-const deployer = new CpiDeployer({
-  credentials: {
-    clientId: process.env.CPI_CLIENT_ID,
-    clientSecret: process.env.CPI_CLIENT_SECRET,
-    tokenUrl: process.env.CPI_TOKEN_URL,
-    apiBaseUrl: process.env.CPI_API_BASE_URL
-  }
-});
+const deployer = new CpiDeployer({ destinationName: 'bpa-integration' });
 
 async function main() {
   const result = await deployer.deployZip({
@@ -84,68 +77,37 @@ main().catch((err) => {
 
 That's it - one class, one call, no CAP/CF/UI5 required.
 
-## Getting your CPI credentials
+## Configuring the CPI destination
 
-`clientId` / `clientSecret` / `tokenUrl` / `apiBaseUrl` come from a **service
-key** on a Process Integration Runtime (`it-rt`, plan `api`) service instance
-in SAP BTP:
+All CPI requests go through an **SAP BTP destination**. The destination holds
+the tenant URL and the OAuth2 client credentials; this package never receives
+a client ID, client secret or token URL. The SAP Cloud SDK
+(`@sap-cloud-sdk/http-client`) resolves the destination and attaches the token.
 
-1. In the BTP cockpit, go to your subaccount's Instances and Subscriptions.
-2. Create (or open) a service instance for **Process Integration Runtime**,
-   plan **API**.
-3. Create a service key for that instance.
-4. From the service key JSON:
-   - `clientid` -> `clientId`
-   - `clientsecret` -> `clientSecret`
-   - `url` under `oauth` (token endpoint) -> `tokenUrl` (looks like
-     `https://<subdomain>.authentication.<region>.hana.ondemand.com/oauth/token`)
-   - `url` at the top level (or under `it-rt`/API metadata, tenant runtime
-     host) -> `apiBaseUrl` (looks like
-     `https://<tenant>.<region>.hana.ondemand.com`)
+- **Destination name:** `new CpiDeployer({ destinationName })`. If omitted, the
+  `CPI_DESTINATION_NAME` environment variable is used, then the default
+  `bpa-integration`.
+- **Destination:** create it in the BTP cockpit (Connectivity > Destinations) with
+  type `HTTP`, the CPI tenant URL as `URL`, and authentication
+  `OAuth2ClientCredentials` using the client ID, client secret and token URL of a
+  *Process Integration Runtime* service key (plan `api`).
+- **Cloud Foundry:** bind a Destination service instance to the app. The SDK
+  reads it from `VCAP_SERVICES`.
+- **Local development:** bind a Destination service instance to the local
+  process and start the app with that binding, for example with CAP:
 
-If you're running on Cloud Foundry and bind that service instance to your
-app, you don't need to do any of this manually - see
-[Credential resolution](#credential-resolution) below.
+  ```bash
+  cds bind destinations -2 cpi-dest-service --kind destination
+  cds bind --exec -- cds watch
+  ```
 
-## Credential resolution
+  Without a binding, the SDK can also read destinations from the `destinations`
+  environment variable (JSON array). That path does not perform OAuth2 token
+  exchange for `OAuth2ClientCredentials` destinations, so use a binding for
+  real tenant calls.
 
-The `credentials` option can be omitted entirely. When it is, `CpiDeployer`
-resolves credentials in this order:
-
-1. **`VCAP_SERVICES`** (Cloud Foundry): looks for a bound service instance
-   named `cpi-ai-platform-api` or labeled `it-rt` (both configurable via
-   `instanceName` / `serviceLabel` options).
-2. **Environment variables**: `CPI_CLIENT_ID`, `CPI_CLIENT_SECRET`,
-   `CPI_TOKEN_URL`, `CPI_API_BASE_URL` (prefix configurable via `envPrefix`).
-
-```js
-// Cloud Foundry: bind the service instance in your manifest/mta.yaml,
-// nothing else needed.
-const deployer = new CpiDeployer();
-
-// Local dev without VCAP_SERVICES: set CPI_CLIENT_ID etc. in the environment.
-const deployer = new CpiDeployer();
-
-// Custom VCAP_SERVICES instance name/label, or a different env var prefix:
-const deployer = new CpiDeployer({
-  instanceName: 'my-cpi-instance',
-  serviceLabel: 'it-rt',
-  envPrefix: 'MY_CPI'  // reads MY_CPI_CLIENT_ID, MY_CPI_CLIENT_SECRET, ...
-});
-```
-
-If none of the above resolve, the first call that needs credentials throws
-with a message explaining exactly what's missing - construction itself never
-throws, so it's safe to instantiate `CpiDeployer` at module load time even
-before secrets are configured.
-
-You can also call `resolveCredentials(options)` directly if you just want
-the resolution logic without the client:
-
-```js
-const { resolveCredentials } = require('@david10ten/deployer');
-const creds = resolveCredentials({ envPrefix: 'MY_CPI' });
-```
+Request paths are relative to the destination URL (for example
+`/api/v1/IntegrationPackages`), so the tenant URL only lives in the destination.
 
 ## API reference
 
@@ -153,25 +115,11 @@ const creds = resolveCredentials({ envPrefix: 'MY_CPI' });
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `credentials` | `{ clientId, clientSecret, tokenUrl, apiBaseUrl }` | - | Explicit credentials; skips all lookup. |
-| `instanceName` | `string` | `'cpi-ai-platform-api'` | `VCAP_SERVICES` instance name to match. |
-| `serviceLabel` | `string` | `'it-rt'` | `VCAP_SERVICES` service label to match. |
-| `envPrefix` | `string` | `'CPI'` | Prefix for env var fallback (`${envPrefix}_CLIENT_ID`, etc.). |
+| `destinationName` | `string` | `CPI_DESTINATION_NAME` or `'bpa-integration'` | Name of the SAP BTP destination for the CPI tenant. |
 
-### `deployer.getCredentials()`
+### `deployer.getDestinationName()`
 
-Returns the resolved `{ clientId, clientSecret, tokenUrl, apiBaseUrl }`.
-Throws if none of the resolution strategies succeed.
-
-### `deployer.getAccessToken()`
-
-```js
-const token = await deployer.getAccessToken();
-```
-
-Fetches (and caches, until ~30s before expiry) an OAuth2 client-credentials
-access token. You normally don't need to call this directly - every other
-method calls it internally.
+Returns the destination name the deployer uses for every CPI call.
 
 ### `deployer.createOrUpdateArtifact({ id, name, packageId, zipBase64 })`
 
@@ -247,8 +195,8 @@ tenant's `MessageProcessingLogs` API for message-level errors instead:
 
 ```js
 if ((await deployer.getArtifactError(id)) === null) {
-  // GET {apiBaseUrl}/api/v1/MessageProcessingLogs?$filter=Status eq 'FAILED' and IntegrationFlowName eq '{name}'&$orderby=LogEnd desc&$top=1
-  // then GET {apiBaseUrl}/api/v1/MessageProcessingLogs('{MessageGuid}')/ErrorInformation/$value
+  // GET <destination URL>/api/v1/MessageProcessingLogs?$filter=Status eq 'FAILED' and IntegrationFlowName eq '{name}'&$orderby=LogEnd desc&$top=1
+  // then GET <destination URL>/api/v1/MessageProcessingLogs('{MessageGuid}')/ErrorInformation/$value
 }
 ```
 
@@ -275,11 +223,10 @@ autocomplete works out of the box in TS or JS-with-JSDoc setups.
 
 ## Error handling
 
-- Missing/invalid credentials -> throws synchronously from
-  `getCredentials()` / any method that needs them, with a message naming
-  exactly which lookup strategies were tried.
+- Destination missing or not usable (not found, OAuth token not fetched) ->
+  the call rejects with a message that names the destination.
 - A failed HTTP call (bad token, artifact not found, tenant error, etc.)
-  rejects with the underlying `axios` error - inspect `err.response.status`
+  rejects with the SAP Cloud SDK error - inspect `err.response.status`
   and `err.response.data` for the CPI tenant's error body.
 - `pollDeploymentStatus` / `deployZip` never throw on a bad *deployment*
   outcome - they resolve with `{ status: 'ERROR' }` or `{ status: 'TIMEOUT' }`
@@ -326,14 +273,7 @@ const { CpiDeployer } = require('@david10ten/deployer');
 const app = express();
 app.use(express.json({ limit: '20mb' })); // iFlow ZIPs base64-encode into large strings
 
-const deployer = new CpiDeployer({
-  credentials: {
-    clientId: process.env.CPI_CLIENT_ID,
-    clientSecret: process.env.CPI_CLIENT_SECRET,
-    tokenUrl: process.env.CPI_TOKEN_URL,
-    apiBaseUrl: process.env.CPI_API_BASE_URL
-  }
-});
+const deployer = new CpiDeployer({ destinationName: 'bpa-integration' });
 
 app.post('/deploy', async (req, res) => {
   const { id, name, packageId, zipBase64 } = req.body;
@@ -393,17 +333,16 @@ GitHub Packages like any real consumer would, not from local source. See
 
 ## Troubleshooting
 
-- **`CPI credentials not found...`** - none of `credentials`,
-  `VCAP_SERVICES`, or the `${envPrefix}_*` env vars resolved. Double-check
-  `instanceName`/`serviceLabel` match your bound service, or that the env
-  vars are actually set in the process running this code (not just your
-  shell).
-- **401 on token request** - `clientId`/`clientSecret` don't match the
-  `tokenUrl`'s tenant, or the service key has been rotated/revoked.
+- **`CPI destination "..." could not be used`** - the destination named by
+  `destinationName` (default `bpa-integration`) was not found, or the app has
+  no Destination service binding. Check the destination name in the BTP cockpit,
+  and for local runs check that `cds bind destinations ...` was done.
+- **401 from CPI** - the destination's OAuth2 client credentials were rejected
+  by the token service. Check the client ID, secret and token URL in the
+  destination.
 - **403/CSRF errors on create/update/deploy** - the CSRF token fetch
-  (`GET /api/v1/IntegrationPackages` with `X-CSRF-Token: Fetch`) failed or
-  its cookie wasn't reused; this usually means the access token itself is
-  invalid or the API base URL is wrong (not the tenant runtime host).
+  (`GET /api/v1/IntegrationPackages` with `X-CSRF-Token: Fetch`) failed or its
+  cookie was not reused. Check that the destination URL is the tenant API host.
 - **`status: 'TIMEOUT'` from `deployZip`** - deployment was triggered but
   didn't reach `STARTED`/`ERROR` within `timeoutMs`. Increase `timeoutMs`,
   or check Integration Suite's monitoring UI for the artifact directly -

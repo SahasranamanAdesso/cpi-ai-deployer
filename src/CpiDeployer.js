@@ -1,7 +1,7 @@
 'use strict';
 
-const axios = require('axios');
-const { resolveCredentials } = require('./credentials');
+const sdk = require('@sap-cloud-sdk/http-client');
+const { resolveDestinationName } = require('./credentials');
 
 /**
  * CpiDeployer
@@ -10,19 +10,16 @@ const { resolveCredentials } = require('./credentials');
  * Integration Suite (CPI) Integration Designtime Artifacts via the
  * Integration Runtime (`it-rt`) OData API, and polling deployment status.
  *
+ * Every request goes through a SAP BTP destination (default name
+ * 'bpa-integration'). The SAP Cloud SDK resolves the destination and performs
+ * the OAuth2 authentication, so this class never sees a client secret or token.
+ *
  * Usable from any Node.js application - CAP, Express, a CLI, a script, etc.
  *
  * @example
  *   const { CpiDeployer } = require('@david10ten/deployer');
  *
- *   const deployer = new CpiDeployer({
- *     credentials: {
- *       clientId: '...',
- *       clientSecret: '...',
- *       tokenUrl: 'https://<subdomain>.authentication.<region>.hana.ondemand.com/oauth/token',
- *       apiBaseUrl: 'https://<tenant>.<region>.hana.ondemand.com'
- *     }
- *   });
+ *   const deployer = new CpiDeployer({ destinationName: 'bpa-integration' });
  *
  *   const result = await deployer.deployZip({
  *     id: 'MyFlow',
@@ -31,59 +28,63 @@ const { resolveCredentials } = require('./credentials');
  *     zipBase64: fs.readFileSync('./MyFlow.zip').toString('base64')
  *   });
  */
+
+// Only name=value pairs are sent back as a Cookie header; Set-Cookie attributes
+// (Path, HttpOnly, ...) are dropped.
+function cookieHeader(setCookie) {
+  return [].concat(setCookie || [])
+    .map((line) => String(line).split(';')[0].trim())
+    .filter(Boolean)
+    .join('; ') || undefined;
+}
+
 class CpiDeployer {
   /**
    * @param {object} [options]
-   * @param {object} [options.credentials] Explicit { clientId, clientSecret, tokenUrl, apiBaseUrl }.
-   *   If omitted, credentials are resolved from VCAP_SERVICES, then from environment variables.
-   * @param {string} [options.instanceName='cpi-ai-platform-api'] VCAP_SERVICES instance name to match.
-   * @param {string} [options.serviceLabel='it-rt'] VCAP_SERVICES service label to match.
-   * @param {string} [options.envPrefix='CPI'] Env var prefix used for the fallback lookup.
+   * @param {string} [options.destinationName='bpa-integration'] Name of the BTP destination for the CPI tenant.
+   *   Falls back to the CPI_DESTINATION_NAME environment variable, then to 'bpa-integration'.
    */
   constructor(options = {}) {
     this._options = options;
-    this._cachedToken = null;
-    this._cachedTokenExpiry = 0;
   }
 
-  /** Resolve credentials lazily so construction never throws for a bad env at startup. */
-  getCredentials() {
-    return resolveCredentials(this._options);
+  /** Name of the BTP destination used for every CPI request. */
+  getDestinationName() {
+    return resolveDestinationName(this._options);
   }
 
-  async getAccessToken() {
-    const now = Date.now();
-    if (this._cachedToken && now < this._cachedTokenExpiry - 30_000) {
-      return this._cachedToken;
+  /**
+   * Send one request to the CPI tenant through the destination. `config.url`
+   * is relative to the destination URL (e.g. '/api/v1/IntegrationPackages').
+   */
+  async _request(config) {
+    const destinationName = this.getDestinationName();
+    try {
+      return await sdk.executeHttpRequest({ destinationName }, config);
+    } catch (err) {
+      // HTTP errors keep their `response` (status, data) for callers to inspect.
+      // Anything else (destination not found, token could not be fetched,
+      // network failure) is re-raised with the destination name in the message.
+      if (err.response) throw err;
+      throw Object.assign(
+        new Error(`CPI destination "${destinationName}" could not be used: ${err.message}`),
+        { cause: err }
+      );
     }
-
-    const { clientId, clientSecret, tokenUrl } = this.getCredentials();
-
-    const response = await axios.post(
-      tokenUrl,
-      new URLSearchParams({ grant_type: 'client_credentials' }).toString(),
-      {
-        auth: { username: clientId, password: clientSecret },
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-      }
-    );
-
-    this._cachedToken = response.data.access_token;
-    this._cachedTokenExpiry = now + response.data.expires_in * 1000;
-    return this._cachedToken;
   }
 
-  async _getCsrfTokenAndCookie(apiBaseUrl, accessToken) {
-    const response = await axios.get(`${apiBaseUrl}/api/v1/IntegrationPackages`, {
+  async _getCsrfTokenAndCookie() {
+    const response = await this._request({
+      method: 'GET',
+      url: '/api/v1/IntegrationPackages',
       headers: {
-        Authorization: `Bearer ${accessToken}`,
         'X-CSRF-Token': 'Fetch'
       }
     });
 
     return {
       csrfToken: response.headers['x-csrf-token'],
-      cookie: response.headers['set-cookie']
+      cookie: cookieHeader(response.headers['set-cookie'])
     };
   }
 
@@ -102,12 +103,9 @@ class CpiDeployer {
       throw new Error('createOrUpdateArtifact requires id, name, packageId and zipBase64.');
     }
 
-    const { apiBaseUrl } = this.getCredentials();
-    const accessToken = await this.getAccessToken();
-    const { csrfToken, cookie } = await this._getCsrfTokenAndCookie(apiBaseUrl, accessToken);
+    const { csrfToken, cookie } = await this._getCsrfTokenAndCookie();
 
     const headers = {
-      Authorization: `Bearer ${accessToken}`,
       'X-CSRF-Token': csrfToken,
       Cookie: cookie,
       'Content-Type': 'application/json'
@@ -116,7 +114,12 @@ class CpiDeployer {
     const body = { Name: name, Id: id, PackageId: packageId, ArtifactContent: zipBase64 };
 
     try {
-      await axios.post(`${apiBaseUrl}/api/v1/IntegrationDesigntimeArtifacts`, body, { headers });
+      await this._request({
+        method: 'POST',
+        url: '/api/v1/IntegrationDesigntimeArtifacts',
+        data: body,
+        headers
+      });
       return { created: true };
     } catch (err) {
       const status = err.response && err.response.status;
@@ -129,11 +132,12 @@ class CpiDeployer {
         status === 409 || (typeof messageText === 'string' && /already exists/i.test(messageText));
 
       if (alreadyExists) {
-        await axios.put(
-          `${apiBaseUrl}/api/v1/IntegrationDesigntimeArtifacts(Id='${id}',Version='active')`,
-          body,
-          { headers }
-        );
+        await this._request({
+          method: 'PUT',
+          url: `/api/v1/IntegrationDesigntimeArtifacts(Id='${id}',Version='active')`,
+          data: body,
+          headers
+        });
         return { created: false, updated: true };
       }
       throw err;
@@ -150,23 +154,19 @@ class CpiDeployer {
   async deployArtifact(id, version = 'active') {
     if (!id) throw new Error('deployArtifact requires an artifact id.');
 
-    const { apiBaseUrl } = this.getCredentials();
-    const accessToken = await this.getAccessToken();
-    const { csrfToken, cookie } = await this._getCsrfTokenAndCookie(apiBaseUrl, accessToken);
+    const { csrfToken, cookie } = await this._getCsrfTokenAndCookie();
 
-    const url = `${apiBaseUrl}/api/v1/DeployIntegrationDesigntimeArtifact?Id='${id}'&Version='${version}'`;
+    const url = `/api/v1/DeployIntegrationDesigntimeArtifact?Id='${id}'&Version='${version}'`;
 
-    const response = await axios.post(
+    const response = await this._request({
+      method: 'POST',
       url,
-      {},
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'X-CSRF-Token': csrfToken,
-          Cookie: cookie
-        }
+      data: {},
+      headers: {
+        'X-CSRF-Token': csrfToken,
+        Cookie: cookie
       }
-    );
+    });
 
     return response.data;
   }
@@ -181,13 +181,12 @@ class CpiDeployer {
    * @param {number} [options.intervalMs=3000]
    */
   async pollDeploymentStatus(id, { timeoutMs = 60_000, intervalMs = 3000 } = {}) {
-    const { apiBaseUrl } = this.getCredentials();
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
-      const accessToken = await this.getAccessToken();
-      const response = await axios.get(`${apiBaseUrl}/api/v1/IntegrationRuntimeArtifacts('${id}')`, {
-        headers: { Authorization: `Bearer ${accessToken}` }
+      const response = await this._request({
+        method: 'GET',
+        url: `/api/v1/IntegrationRuntimeArtifacts('${id}')`
       });
 
       const status = response.data.d ? response.data.d.Status : response.data.Status;
@@ -209,16 +208,15 @@ class CpiDeployer {
    * @returns {Promise<Array<object>>} Artifact objects (`Id`, `Name`, `Status`, `DeployedBy`, `DeployedOn`, ...).
    */
   async listArtifacts({ status } = {}) {
-    const { apiBaseUrl } = this.getCredentials();
-    const accessToken = await this.getAccessToken();
-
-    let url = `${apiBaseUrl}/api/v1/IntegrationRuntimeArtifacts`;
+    let url = '/api/v1/IntegrationRuntimeArtifacts';
     if (status) {
       url += `?$filter=${encodeURIComponent(`Status eq '${status}'`)}`;
     }
 
-    const response = await axios.get(url, {
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
+    const response = await this._request({
+      method: 'GET',
+      url,
+      headers: { Accept: 'application/json' }
     });
 
     const body = response.data;
@@ -240,13 +238,11 @@ class CpiDeployer {
   async getArtifactError(id) {
     if (!id) throw new Error('getArtifactError requires an artifact id.');
 
-    const { apiBaseUrl } = this.getCredentials();
-    const accessToken = await this.getAccessToken();
-
-    const response = await axios.get(
-      `${apiBaseUrl}/api/v1/IntegrationRuntimeArtifacts('${encodeURIComponent(id)}')/ErrorInformation/$value`,
-      { headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' } }
-    );
+    const response = await this._request({
+      method: 'GET',
+      url: `/api/v1/IntegrationRuntimeArtifacts('${encodeURIComponent(id)}')/ErrorInformation/$value`,
+      headers: { Accept: 'application/json' }
+    });
 
     const body = response.data;
     if (!body || (typeof body === 'string' && body.trim() === '')) return null;

@@ -1,6 +1,6 @@
 'use strict';
 
 const { CpiDeployer } = require('./CpiDeployer');
-const { resolveCredentials } = require('./credentials');
+const { resolveDestinationName, DEFAULT_DESTINATION_NAME } = require('./credentials');
 
-module.exports = { CpiDeployer, resolveCredentials };
+module.exports = { CpiDeployer, resolveDestinationName, DEFAULT_DESTINATION_NAME };
